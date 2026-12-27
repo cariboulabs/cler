@@ -48,9 +48,10 @@ struct TaskPolicyBase {
 
     static constexpr size_t park_fallback_sleep_us = 1000;
 
-    static inline void park(const std::atomic<uint32_t>& sleep_epoch, uint32_t expected) {
+    static inline void park(const std::atomic<uint32_t>& sleep_epoch, uint32_t expected,
+                            size_t timeout_us = park_fallback_sleep_us) {
         if (sleep_epoch.load(std::memory_order_acquire) != expected) return;
-        Derived::sleep_us(park_fallback_sleep_us);
+        Derived::sleep_us(timeout_us);
     }
 
     static inline void unpark(std::atomic<uint32_t>&) {}

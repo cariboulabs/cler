@@ -112,3 +112,7 @@ endfunction()
 add_rtos_policy_test(freertos_task_policy_test cler_freertos_tpolicy.hpp FreeRTOSTaskPolicy freertos_examples)
 add_rtos_policy_test(threadx_task_policy_test cler_threadx_tpolicy.hpp ThreadXTaskPolicy threadx_examples)
 add_rtos_policy_test(zephyr_task_policy_test cler_zephyr_tpolicy.hpp ZephyrTaskPolicy zephyr_examples)
+
+add_executable(wakeup_test test_wakeups.cpp)
+target_link_libraries(wakeup_test gtest_main cler::cler Threads::Threads)
+add_test(NAME wakeup_test COMMAND wakeup_test)

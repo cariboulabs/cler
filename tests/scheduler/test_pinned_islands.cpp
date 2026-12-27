@@ -398,7 +398,6 @@ TEST(PinnedIslandsTest, SecondRunStartsFromCleanState) {
     EXPECT_EQ(fg.block_costs()[1].ewma_items_per_call, 0.0);
     EXPECT_GT(fg.stats()[1].successful_procedures, 0u);
     EXPECT_LT(fg.stats()[1].successful_procedures, first_run_successes);
-    EXPECT_EQ(fg.total_park_events(), 0u);
 }
 
 TEST(PinnedIslandsTest, MatchesFixedThreadPoolOnSteadyChain) {

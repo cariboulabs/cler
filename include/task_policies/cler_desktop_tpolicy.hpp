@@ -105,8 +105,9 @@ struct DesktopTaskPolicy : TaskPolicyBase<DesktopTaskPolicy> {
         return const_cast<uint32_t*>(reinterpret_cast<const uint32_t*>(&sleep_epoch));
     }
 
-    static inline void park(const std::atomic<uint32_t>& sleep_epoch, uint32_t expected) {
-        struct timespec timeout{0, static_cast<long>(park_timeout_us * 1000)};
+    static inline void park(const std::atomic<uint32_t>& sleep_epoch, uint32_t expected,
+                            size_t timeout_us = park_timeout_us) {
+        struct timespec timeout{0, static_cast<long>(timeout_us * 1000)};
         syscall(SYS_futex, futex_word(sleep_epoch), FUTEX_WAIT_PRIVATE, expected, &timeout, nullptr, 0);
     }
 
@@ -124,11 +125,12 @@ struct DesktopTaskPolicy : TaskPolicyBase<DesktopTaskPolicy> {
         return slots[(reinterpret_cast<uintptr_t>(&sleep_epoch) / 64) % 16];
     }
 
-    static inline void park(const std::atomic<uint32_t>& sleep_epoch, uint32_t expected) {
+    static inline void park(const std::atomic<uint32_t>& sleep_epoch, uint32_t expected,
+                            size_t timeout_us = park_timeout_us) {
         ParkSlot& slot = park_slot(sleep_epoch);
         std::unique_lock<std::mutex> lock(slot.mutex);
         if (sleep_epoch.load(std::memory_order_acquire) != expected) return;
-        slot.cv.wait_for(lock, std::chrono::microseconds(park_timeout_us));
+        slot.cv.wait_for(lock, std::chrono::microseconds(timeout_us));
     }
 
     static inline void unpark(std::atomic<uint32_t>& sleep_epoch) {

@@ -151,6 +151,14 @@ cler::BlockRunner(&gain, &sink.in), ...)`, then `fg.run(config)`/`fg.stop()`.
 | >20 blocks | PinnedIslands or FixedThreadPool |
 | sparse/intermittent data | PinnedIslands |
 
+**Idle threads park, under every scheduler** (`schedulers/detail/cler_park.hpp`).
+A block that moves samples wakes the threads of the blocks it shares an edge
+with, in both directions: a consumer waits for samples, a producer for space.
+Time and hardware wake nobody, so every park is bounded at 1 ms, and that bound
+also hides a lost wake as mere slowness. Changes to wake code must pass
+`tests/scheduler/test_wakeups.cpp`, which parks for 2 s instead. The RTOS
+policies have no `unpark` yet: there a wake waits out the sleep.
+
 `cler::flowgraph_config::pinned_islands(2)` (= `embedded_optimized()`) is the
 right default on a 2-core target. Repartition invariant: block ownership must
 not change until every worker stopped executing its old island (channels are
@@ -166,6 +174,10 @@ only, static allocation via compile-time buffer sizes, no exceptions.
   ratio; prefer it whenever the ratio is a fixed fraction.
 - Take the extra worker on 2-core: `pinned_islands(2)` meets rate where
   `pinned_islands(1)` loses 17% of capacity under load.
+- `perf_core_matrix` is the A/B for core changes: alternate old and new binaries,
+  and run old against old first, since that spread is what you can detect.
+- Spreading PinnedIslands workers over physical cores instead of hyperthread
+  siblings measured no difference on x86 (2026-12); it was not kept.
 - Confirm the graph meets the sample rate before comparing any CPU number.
 - Hand-written FP loops need `-ffast-math` to vectorize on NEON (it changes
   NaN/Inf behavior — validate decode after enabling).

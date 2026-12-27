@@ -128,7 +128,7 @@ CLER is fully supported on **Linux** and **macOS**. Windows users should use [Wi
   - **Simple Setup**: WSL2 takes minutes to install and integrates seamlessly with Windows
 
 * **Schedulers** </br>
-CLER includes three schedulers: **ThreadPerBlock** (default, simple, debuggable), **FixedThreadPool** (round-robin workers, good for uniform fan-out) and **PinnedIslands** (core-pinned, cost-partitioned islands whose idle workers park instead of spinning — the pick for 2-core targets). Per-block statistics are opt-in (`collect_detailed_stats`) so the hot path stays clean.
+CLER includes three schedulers: **ThreadPerBlock** (default, simple, debuggable), **FixedThreadPool** (round-robin workers, good for uniform fan-out) and **PinnedIslands** (core-pinned, cost-partitioned islands, the pick for 2-core targets). Idle threads park under all three and are woken by their neighbours. Per-block statistics are opt-in (`collect_detailed_stats`) so the hot path stays clean.
 
 * **Flowgraph vs Streamlined** </br>
 CLER supports two architectural styles:

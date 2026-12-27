@@ -276,6 +276,12 @@ namespace cler {
 
         using Partition = sched::Partition<_N, DEFAULT_MAX_WORKERS>;
 
+        // Threads that own one block park in the slot of that block, pool workers
+        // in the slots after them.
+        static constexpr std::size_t kFirstWorkerSlot = _N;
+        using ParkGroup = sched::detail::ParkGroup<TaskPolicy, _N + DEFAULT_MAX_WORKERS>;
+        using IdleWaiter = sched::detail::IdleWaiter<TaskPolicy, typename ParkGroup::WorkerParkState>;
+
         FlowGraph(BlockRunners... runners)
             : _runners(std::make_tuple(std::forward<BlockRunners>(std::move(runners))...)) {
             derive_edges();
@@ -333,14 +339,37 @@ namespace cler {
             }
 
             void launch_may_block_tasks(const FlowGraphConfig& config) {
-                _graph->template launch_may_block_tasks_impl<false>(
-                    std::make_index_sequence<_N>{}, config, NoProgressNotification{});
+                _graph->template launch_may_block_tasks_impl<false>(std::make_index_sequence<_N>{}, config);
             }
 
-            template<typename ProgressNotifier>
-            void launch_may_block_tasks_sampled(const FlowGraphConfig& config, ProgressNotifier notify_progress) {
-                _graph->template launch_may_block_tasks_impl<true>(
-                    std::make_index_sequence<_N>{}, config, notify_progress);
+            void launch_may_block_tasks_sampled(const FlowGraphConfig& config) {
+                _graph->template launch_may_block_tasks_impl<true>(std::make_index_sequence<_N>{}, config);
+            }
+
+            IdleWaiter idle_waiter(size_t worker_id, size_t spin_passes,
+                                   size_t first_timeout_us = sched::detail::kParkMaxTimeoutUs) {
+                return IdleWaiter(_graph->_park[kFirstWorkerSlot + worker_id], spin_passes, first_timeout_us);
+            }
+
+            size_t first_park_timeout_us(size_t block) const { return _graph->first_park_timeout_us(block); }
+
+            void wake_neighbors(size_t block, size_t worker_id) {
+                _graph->wake_neighbors(block, kFirstWorkerSlot + worker_id);
+            }
+
+            void wake_workers(size_t self_id, size_t worker_count) {
+                _graph->_park.wake_range(kFirstWorkerSlot, worker_count, kFirstWorkerSlot + self_id);
+            }
+
+            template<typename Queues>
+            void assign_blocks_to_workers(const Queues& queues, size_t worker_count) {
+                for (size_t block = 0; block < _N; ++block) {
+                    for (size_t w = 0; w < worker_count; ++w) {
+                        if (!queues.is_block_owner(w, block)) continue;
+                        _graph->_slot_of_block[block].store(static_cast<uint16_t>(kFirstWorkerSlot + w),
+                                                            std::memory_order_relaxed);
+                    }
+                }
             }
 
             void warn_unresolved_edges() {
@@ -378,7 +407,7 @@ namespace cler {
                 const size_t count = collect_regular_ids(ids);
                 for (size_t idx = 0; idx < count; ++idx) {
                     _graph->template launch_thread_per_block_task_dispatch_impl<false>(
-                        std::make_index_sequence<_N>{}, ids[idx], config, NoProgressNotification{});
+                        std::make_index_sequence<_N>{}, ids[idx], config);
                 }
             }
 
@@ -401,10 +430,10 @@ namespace cler {
                 _graph->_stats[index].total_dead_time_s += seconds;
             }
 
-            void set_block_runtime_from_start(size_t index) {
-                auto end_time = std::chrono::high_resolution_clock::now();
-                std::chrono::duration<double> total_runtime = end_time - _graph->_block_start_times[index];
-                _graph->_stats[index].total_runtime_s = total_runtime.count();
+            void note_worker_exit() {
+                _graph->_worker_exit_ns.store(
+                    std::chrono::high_resolution_clock::now().time_since_epoch() / std::chrono::nanoseconds(1),
+                    std::memory_order_relaxed);
             }
 
         private:
@@ -477,6 +506,7 @@ namespace cler {
 
         void stop() {
             _stop_flag.store(true, std::memory_order_release);
+            _park.wake_all();
 
             switch (_config.scheduler) {
                 case SchedulerType::ThreadPerBlock: {
@@ -501,6 +531,7 @@ namespace cler {
             for (size_t i = 0; i < _active_task_count; ++i) {
                 TaskPolicy::join_task(_tasks[i]);
             }
+            if (!_joined && _config.collect_detailed_stats) finish_pool_block_stats();
             _joined = true;
         }
 
@@ -546,7 +577,7 @@ namespace cler {
         size_t affinity_failure_count() const { return _affinity_failures.load(std::memory_order_relaxed); }
 
         uint64_t total_park_events() const {
-            return _pinned_state.park_states.total_park_events();
+            return _park.total_park_events();
         }
 
         const std::array<Edge, MaxEdges>& edges() const { return _edges; }
@@ -628,6 +659,46 @@ namespace cler {
             std::array<BlockSpan, _N> spans{};
             collect_spans_impl(std::make_index_sequence<_N>{}, spans);
             collect_edges_impl(std::make_index_sequence<_N>{}, spans);
+            index_neighbors();
+        }
+
+        // Both ends of an edge: a consumer waits for samples, a producer for space.
+        void index_neighbors() {
+            size_t cursor = 0;
+            for (size_t block = 0; block < _N; ++block) {
+                _neighbor_begin[block] = cursor;
+                for (size_t e = 0; e < _edge_count; ++e) {
+                    if (_edges[e].producer == _edges[e].consumer) continue;
+                    if (_edges[e].producer == block) _neighbors[cursor++] = _edges[e].consumer;
+                    if (_edges[e].consumer == block) _neighbors[cursor++] = _edges[e].producer;
+                }
+            }
+            _neighbor_begin[_N] = cursor;
+        }
+
+        // A block without an input edge waits for time or hardware, which wakes nobody.
+        size_t first_park_timeout_us(size_t block) const {
+            for (size_t e = 0; e < _edge_count; ++e) {
+                if (_edges[e].consumer == block && _edges[e].producer != block) return sched::detail::kParkMaxTimeoutUs;
+            }
+            return sched::detail::kParkPollTimeoutUs;
+        }
+
+        void wake_neighbors(size_t block, size_t self_slot) {
+            if (_unresolved_edge_count != 0) {
+                _park.wake_range(0, _N + DEFAULT_MAX_WORKERS, self_slot);
+                return;
+            }
+            bool prepared = false;
+            for (size_t k = _neighbor_begin[block]; k < _neighbor_begin[block + 1]; ++k) {
+                const size_t slot = _slot_of_block[_neighbors[k]].load(std::memory_order_relaxed);
+                if (slot == self_slot) continue;
+                if (!prepared) {
+                    ParkGroup::prepare_wake();
+                    prepared = true;
+                }
+                _park.wake(slot);
+            }
         }
 
         
@@ -714,14 +785,9 @@ namespace cler {
         }
 
     public:
-        
-        struct NoProgressNotification {
-            void operator()() const {}
-        };
 
-        template<std::size_t I, bool CostSampling, typename ProgressNotifier>
-        void run_block_at_index_thread_per_block(const FlowGraphConfig& config,
-                                                 ProgressNotifier notify_progress) {
+        template<std::size_t I, bool CostSampling>
+        void run_block_at_index_thread_per_block(const FlowGraphConfig& config) {
             static_assert(I < _N, "Block index out of bounds");
             auto& runner = std::get<I>(_runners);
             auto& stats = _stats[I];
@@ -740,7 +806,7 @@ namespace cler {
                 t_start = t_last = std::chrono::high_resolution_clock::now();
             }
 
-            BackoffState backoff_state{};
+            IdleWaiter waiter(_park[I], sched::detail::kParkAfterZeroPasses, first_park_timeout_us(I));
 
             while (!_stop_flag.load(std::memory_order_relaxed)) {
                 bool did_work_in_batch = false;
@@ -780,14 +846,14 @@ namespace cler {
                             successful++;
                         }
                         did_work_in_batch = true;
+                        wake_neighbors(I, I);
                     }
                 }
 
                 if (did_work_in_batch) {
-                    TaskPolicy::backoff_reset(backoff_state);
-                    notify_progress();
+                    waiter.on_progress();
                 } else if (batch_failed) {
-                    TaskPolicy::backoff(backoff_state);
+                    waiter.on_idle();
                 }
             }
 
@@ -807,7 +873,7 @@ namespace cler {
         void launch_tasks_impl(std::index_sequence<Is...>, const FlowGraphConfig& config) {
             static_assert(((Is < _N) && ...), "All block indices must be within bounds");
             ((_tasks[Is] = TaskPolicy::create_task([this, config]() {
-                run_block_at_index_thread_per_block<Is, false>(config, NoProgressNotification{});
+                run_block_at_index_thread_per_block<Is, false>(config);
             })), ...);
             _active_task_count = _N;  // ThreadPerBlock creates one task per block
         }
@@ -838,27 +904,25 @@ namespace cler {
             (collect_regular_block_id_for_index<Is>(ids, count), ...);
         }
 
-        template<std::size_t I, bool CostSampling, typename ProgressNotifier>
-        void launch_may_block_task_for_index(const FlowGraphConfig& config, ProgressNotifier notify_progress) {
+        template<std::size_t I, bool CostSampling>
+        void launch_may_block_task_for_index(const FlowGraphConfig& config) {
             if (std::get<I>(_runners).may_block) {
-                _tasks[_active_task_count++] = TaskPolicy::create_task([this, config, notify_progress]() {
-                    run_block_at_index_thread_per_block<I, CostSampling>(config, notify_progress);
+                _tasks[_active_task_count++] = TaskPolicy::create_task([this, config]() {
+                    run_block_at_index_thread_per_block<I, CostSampling>(config);
                 });
             }
         }
 
-        template<bool CostSampling, typename ProgressNotifier, std::size_t... Is>
-        void launch_may_block_tasks_impl(std::index_sequence<Is...>, const FlowGraphConfig& config,
-                                         ProgressNotifier notify_progress) {
-            (launch_may_block_task_for_index<Is, CostSampling>(config, notify_progress), ...);
+        template<bool CostSampling, std::size_t... Is>
+        void launch_may_block_tasks_impl(std::index_sequence<Is...>, const FlowGraphConfig& config) {
+            (launch_may_block_task_for_index<Is, CostSampling>(config), ...);
         }
 
-        template<bool CostSampling, typename ProgressNotifier, std::size_t... Is>
+        template<bool CostSampling, std::size_t... Is>
         void launch_thread_per_block_task_dispatch_impl(std::index_sequence<Is...>, size_t index,
-                                                        const FlowGraphConfig& config,
-                                                        ProgressNotifier notify_progress) {
-            (void)((index == Is ? (_tasks[_active_task_count++] = TaskPolicy::create_task([this, config, notify_progress]() {
-                run_block_at_index_thread_per_block<Is, CostSampling>(config, notify_progress);
+                                                        const FlowGraphConfig& config) {
+            (void)((index == Is ? (_tasks[_active_task_count++] = TaskPolicy::create_task([this, config]() {
+                run_block_at_index_thread_per_block<Is, CostSampling>(config);
             }), true) : false) || ...);
         }
 
@@ -866,6 +930,10 @@ namespace cler {
         typename ThreadPerBlockScheduler::State _thread_state;
         typename FixedThreadPoolScheduler::State _fixed_state;
         typename PinnedIslandsScheduler::State _pinned_state;
+        ParkGroup _park;
+        std::array<std::atomic<uint16_t>, _N> _slot_of_block{};
+        std::array<size_t, _N + 1> _neighbor_begin{};
+        std::array<uint8_t, 2 * MaxEdges> _neighbors{};
         std::tuple<BlockRunners...> _runners;
         std::array<typename TaskPolicy::task_type, _N> _tasks;
         std::atomic<bool> _stop_flag{false};
@@ -890,6 +958,18 @@ namespace cler {
         size_t _active_task_count{0};  // Track actual created tasks to fix stop() hang
 
         std::atomic<size_t> _affinity_failures{0};
+        std::atomic<int64_t> _worker_exit_ns{0};
+
+        // Blocks with a thread of their own already recorded their runtime.
+        void finish_pool_block_stats() {
+            const int64_t exit_ns = _worker_exit_ns.load(std::memory_order_relaxed);
+            if (exit_ns == 0) return;
+            for (size_t i = 0; i < _N; ++i) {
+                if (!_is_regular_block[i]) continue;
+                const int64_t start_ns = _block_start_times[i].time_since_epoch() / std::chrono::nanoseconds(1);
+                _stats[i].total_runtime_s = static_cast<double>(exit_ns - start_ns) * 1e-9;
+            }
+        }
 
         void terminate_on_error() {
             _stop_flag.store(true, std::memory_order_release);
@@ -1140,6 +1220,9 @@ namespace cler {
                 sample.ewma_items_per_call_bits.store(0, std::memory_order_relaxed);
             }
             _pinned_state.reset();
+            _park.reset();
+            for (size_t i = 0; i < _N; ++i) _slot_of_block[i].store(static_cast<uint16_t>(i), std::memory_order_relaxed);
+            _worker_exit_ns.store(0, std::memory_order_relaxed);
             _affinity_failures.store(0, std::memory_order_relaxed);
             _active_task_count = 0;
         }

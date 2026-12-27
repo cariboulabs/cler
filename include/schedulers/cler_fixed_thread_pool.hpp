@@ -1,6 +1,7 @@
 #pragma once
 
 #include "detail/cler_partition.hpp"
+#include "detail/cler_park.hpp"
 #include "../task_policies/cler_task_policy_base.hpp"
 #include <algorithm>
 #include <chrono>
@@ -43,6 +44,7 @@ namespace cler {
                     host.launch_task_per_regular_block(config);
                 } else {
                     state.queues.initialize(regular_ids.data(), regular_count, effective_worker_count);
+                    host.assign_blocks_to_workers(state.queues, effective_worker_count);
 
                     // The partition hands out contiguous chunks, so the tail workers can end
                     // up with nothing; spawning them would leave threads backing off forever.
@@ -67,7 +69,13 @@ namespace cler {
                     TaskPolicy::pin_to_core(worker_id);
                 }
 
-                BackoffState backoff_state{};
+                size_t first_timeout_us = detail::kParkMaxTimeoutUs;
+                for (size_t i = 0; i < Host::block_count; ++i) {
+                    if (state.queues.is_block_owner(worker_id, i)) {
+                        first_timeout_us = (std::min)(first_timeout_us, host.first_park_timeout_us(i));
+                    }
+                }
+                auto waiter = host.idle_waiter(worker_id, detail::kParkAfterZeroPasses, first_timeout_us);
 
                 while (!host.stop_requested()) {
                     state.queues.reset_pass(worker_id);
@@ -89,23 +97,20 @@ namespace cler {
                             host.add_block_dead_time(block_idx, dt.count());
                         }
 
-                        did_work_in_pass = did_work_in_pass || block_did_work;
+                        if (block_did_work) {
+                            did_work_in_pass = true;
+                            host.wake_neighbors(block_idx, worker_id);
+                        }
                     }
 
                     if (did_work_in_pass) {
-                        TaskPolicy::backoff_reset(backoff_state);
+                        waiter.on_progress();
                     } else {
-                        TaskPolicy::backoff(backoff_state);
+                        waiter.on_idle();
                     }
                 }
 
-                if (config.collect_detailed_stats) {
-                    for (size_t i = 0; i < Host::block_count; ++i) {
-                        if (state.queues.is_block_owner(worker_id, i)) {
-                            host.set_block_runtime_from_start(i);
-                        }
-                    }
-                }
+                host.note_worker_exit();
             }
         };
 
