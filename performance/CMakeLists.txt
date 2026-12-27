@@ -14,6 +14,9 @@ add_executable(perf_lora_receiver_shape perf_lora_receiver_shape.cpp)
 target_link_libraries(perf_lora_receiver_shape cler::desktop_blocks)
 
 if(UNIX)
+  add_executable(perf_core_matrix perf_core_matrix.cpp)
+  target_link_libraries(perf_core_matrix cler::cler)
+
   add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cpugov.sh
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/cpugov.sh ${CMAKE_CURRENT_BINARY_DIR}/cpugov.sh
