@@ -137,6 +137,17 @@ static inline int k_thread_create(k_thread_t* thread, k_thread_stack_t* stack,
     return 0;
 }
 
+static inline int k_thread_join(k_thread_t* thread, int32_t timeout) {
+    (void)timeout;
+    if (!thread || !thread->thread_ptr) return -1;
+    thread->thread_ptr->join();
+    delete thread->thread_ptr;
+    delete thread->entry_func;
+    thread->thread_ptr = nullptr;
+    thread->entry_func = nullptr;
+    return 0;
+}
+
 static inline void k_thread_join_and_destroy(k_thread_t* thread) {
     if (!thread) return;
     if (thread->thread_ptr) {

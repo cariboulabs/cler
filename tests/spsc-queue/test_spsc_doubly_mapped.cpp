@@ -726,3 +726,43 @@ TEST_F(SPSCQueueDoublyMappedTest, NonDividingElementSizeSurvivesTheWrap) {
         q.commit_read(avail);
     }
 }
+
+// The dbf calls work from a cached peer index. A commit sized from size()/space()
+// can move past that cache, which must not then be read as a wrapped, near-full ring.
+TEST(SPSCQueueStaleCacheTest, ReadCommitSizedFromSizeLeavesRingEmpty) {
+    dro::SPSCQueue<float> queue(4096);
+    std::vector<float> data(100, 1.0f);
+
+    ASSERT_EQ(queue.writeN(data.data(), 100), 100u);
+    ASSERT_EQ(queue.read_dbf().second, 100u);
+    queue.commit_read(100);
+
+    ASSERT_EQ(queue.writeN(data.data(), 50), 50u);
+    queue.commit_read(queue.size());
+
+    ASSERT_EQ(queue.size(), 0u);
+    EXPECT_EQ(queue.read_dbf().second, 0u);
+    float value;
+    EXPECT_FALSE(queue.try_pop(value));
+
+    ASSERT_EQ(queue.writeN(data.data(), 7), 7u);
+    EXPECT_EQ(queue.read_dbf().second, 7u);
+}
+
+TEST(SPSCQueueStaleCacheTest, WriteCommitSizedFromSpaceLeavesRingFull) {
+    dro::SPSCQueue<float> queue(4096);
+    const size_t capacity = queue.capacity();
+    std::vector<float> data(capacity, 1.0f);
+
+    ASSERT_EQ(queue.write_dbf().second, capacity);
+    queue.commit_write(capacity);
+    ASSERT_EQ(queue.readN(data.data(), 100), 100u);
+    queue.commit_write(queue.space());
+
+    ASSERT_EQ(queue.space(), 0u);
+    EXPECT_EQ(queue.write_dbf().second, 0u);
+    EXPECT_FALSE(queue.try_push(1.0f));
+
+    ASSERT_EQ(queue.readN(data.data(), 7), 7u);
+    EXPECT_EQ(queue.write_dbf().second, 7u);
+}

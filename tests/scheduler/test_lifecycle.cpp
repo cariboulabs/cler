@@ -116,6 +116,24 @@ struct FatalSource : public cler::BlockBase {
     }
 };
 
+// Both instances reach their fatal return together, on different threads.
+struct RendezvousFatalSource : public cler::BlockBase {
+    static constexpr bool may_block = true;
+
+    RendezvousFatalSource(std::string name, std::atomic<int>& arrived)
+        : BlockBase(std::move(name)), _arrived(arrived) {}
+
+    cler::Result<cler::Empty, cler::Error> procedure(cler::ChannelBase<float>*) {
+        _arrived.fetch_add(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (_arrived.load() < 2 && std::chrono::steady_clock::now() < deadline) {}
+        return cler::Error::TERM_ProcedureError;
+    }
+
+private:
+    std::atomic<int>& _arrived;
+};
+
 std::vector<cler::FlowGraphConfig> all_schedulers() {
     cler::FlowGraphConfig tpb;
     tpb.scheduler = cler::SchedulerType::ThreadPerBlock;
@@ -284,6 +302,48 @@ TEST(LifecycleTest, FatalErrorCallsTerminateCallbackExactlyOnce) {
             << scheduler_name(config) << " fired the terminate callback "
             << calls.load() << " times";
     }
+}
+
+TEST(LifecycleTest, SimultaneousFatalErrorsCallTerminateCallbackOnce) {
+    for (const auto& config : all_schedulers()) {
+        std::atomic<int> arrived{0};
+        RendezvousFatalSource source0("Fatal0", arrived);
+        RendezvousFatalSource source1("Fatal1", arrived);
+        CountingSink sink0("Sink0", kCapacity);
+        CountingSink sink1("Sink1", kCapacity);
+
+        auto fg = cler::make_desktop_flowgraph(
+            cler::BlockRunner(&source0, &sink0.in),
+            cler::BlockRunner(&source1, &sink1.in),
+            cler::BlockRunner(&sink0),
+            cler::BlockRunner(&sink1)
+        );
+
+        std::atomic<size_t> calls{0};
+        fg.set_on_err_terminate_cb(
+            [](void* ctx) { static_cast<std::atomic<size_t>*>(ctx)->fetch_add(1); }, &calls);
+
+        fg.run(config);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        fg.stop();
+
+        ASSERT_EQ(arrived.load(), 2) << scheduler_name(config);
+        EXPECT_EQ(calls.load(), 1u) << scheduler_name(config);
+    }
+}
+
+TEST(LifecycleDeathTest, RunWithoutStopAborts) {
+    FatalSource source("FatalSource");
+    CountingSink sink("Sink", kCapacity);
+    auto fg = cler::make_desktop_flowgraph(
+        cler::BlockRunner(&source, &sink.in),
+        cler::BlockRunner(&sink)
+    );
+    fg.run();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(fg.is_stopped());
+    EXPECT_DEATH(fg.run(), "FlowGraph::run");
+    fg.stop();
 }
 
 TEST(LifecycleTest, WorkerCountEdgeValuesAreClamped) {

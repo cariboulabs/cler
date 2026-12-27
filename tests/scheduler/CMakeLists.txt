@@ -98,3 +98,17 @@ target_link_libraries(repartition_stress_test
 )
 
 add_test(NAME repartition_stress_test COMMAND repartition_stress_test)
+
+# Task policies against the host mocks of each RTOS
+function(add_rtos_policy_test NAME HEADER POLICY MOCK_DIR)
+    add_executable(${NAME} test_rtos_task_policy.cpp)
+    target_include_directories(${NAME} PRIVATE ${CMAKE_SOURCE_DIR}/embedded_examples/${MOCK_DIR}/mock_environment)
+    target_compile_definitions(${NAME} PRIVATE
+        RTOS_POLICY_HEADER="task_policies/${HEADER}" RTOS_POLICY=cler::${POLICY})
+    target_link_libraries(${NAME} gtest_main cler::cler Threads::Threads)
+    add_test(NAME ${NAME} COMMAND ${NAME})
+endfunction()
+
+add_rtos_policy_test(freertos_task_policy_test cler_freertos_tpolicy.hpp FreeRTOSTaskPolicy freertos_examples)
+add_rtos_policy_test(threadx_task_policy_test cler_threadx_tpolicy.hpp ThreadXTaskPolicy threadx_examples)
+add_rtos_policy_test(zephyr_task_policy_test cler_zephyr_tpolicy.hpp ZephyrTaskPolicy zephyr_examples)

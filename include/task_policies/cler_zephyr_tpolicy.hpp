@@ -23,14 +23,14 @@ struct ZephyrTaskPolicy : TaskPolicyBase<ZephyrTaskPolicy> {
         void* callable;
         void (*invoke)(void*);
         void (*destroy)(void*);
-        struct k_sem* completion_sem;
+        // The kernel links this into its own lists, so it lives here on the heap:
+        // the wrapper is assigned into the task array and moves.
+        struct k_thread thread_data;
     };
 
     struct TaskWrapper {
-        struct k_thread thread_data;
-        k_thread_stack_t* stack_mem;
-        struct k_sem completion_sem;
-        TaskData* task_data;
+        k_thread_stack_t* stack_mem = nullptr;
+        TaskData* task_data = nullptr;
         bool task_completed = false;
     };
 
@@ -54,19 +54,17 @@ struct ZephyrTaskPolicy : TaskPolicyBase<ZephyrTaskPolicy> {
         wrapper.stack_mem = new k_thread_stack_t[CLER_ZEPHYR_STACK_SIZE];
         if (!wrapper.stack_mem) return wrapper;
 
-        k_sem_init(&wrapper.completion_sem, 0, 1);
-
         using FuncType = typename std::decay<Func>::type;
         auto* task_data = new TaskData{
             new FuncType(std::forward<Func>(f)),
             &TaskHelper<FuncType>::invoke,
             &TaskHelper<FuncType>::destroy,
-            &wrapper.completion_sem
+            {}
         };
 
         wrapper.task_data = task_data;
 
-        k_thread_create(&wrapper.thread_data,
+        k_thread_create(&task_data->thread_data,
                         wrapper.stack_mem,
                         CLER_ZEPHYR_STACK_SIZE,
                         thread_entry_point,
@@ -79,7 +77,7 @@ struct ZephyrTaskPolicy : TaskPolicyBase<ZephyrTaskPolicy> {
 
     static void join_task(task_type& wrapper) {
         if (!wrapper.task_completed && wrapper.task_data) {
-            k_sem_take(&wrapper.completion_sem, K_FOREVER);
+            k_thread_join(&wrapper.task_data->thread_data, K_FOREVER);
 
             wrapper.task_data->destroy(wrapper.task_data->callable);
             delete wrapper.task_data;
@@ -101,7 +99,6 @@ private:
         auto* data = static_cast<TaskData*>(p1);
         if (data && data->callable && data->invoke) {
             data->invoke(data->callable);
-            k_sem_give(data->completion_sem);
         }
     }
 };

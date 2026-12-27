@@ -427,8 +427,10 @@ namespace cler {
         }
 
         void run(const FlowGraphConfig& config = FlowGraphConfig{}) {
+            if (!_joined) TaskPolicy::fatal("FlowGraph::run()", "called on a graph that was not stopped; stop() first");
             _config = config;
             _joined = false;
+            _terminate_reported.store(false, std::memory_order_relaxed);
             _stop_flag.store(false, std::memory_order_release);
             
             
@@ -761,10 +763,7 @@ namespace cler {
                         auto err = result.unwrap_err();
 
                         if (is_fatal(err)) {
-                            _stop_flag.store(true, std::memory_order_release);
-                            if (_on_err_terminate_cb) {
-                                _on_err_terminate_cb(_on_err_terminate_context);
-                            }
+                            terminate_on_error();
                             return;
                         }
 
@@ -870,6 +869,7 @@ namespace cler {
         std::tuple<BlockRunners...> _runners;
         std::array<typename TaskPolicy::task_type, _N> _tasks;
         std::atomic<bool> _stop_flag{false};
+        std::atomic<bool> _terminate_reported{false};
         bool _joined = true;
         FlowGraphConfig _config;
         std::array<BlockExecutionStats, _N> _stats;
@@ -890,6 +890,14 @@ namespace cler {
         size_t _active_task_count{0};  // Track actual created tasks to fix stop() hang
 
         std::atomic<size_t> _affinity_failures{0};
+
+        void terminate_on_error() {
+            _stop_flag.store(true, std::memory_order_release);
+            if (_terminate_reported.exchange(true, std::memory_order_relaxed)) return;
+            if (_on_err_terminate_cb) {
+                _on_err_terminate_cb(_on_err_terminate_context);
+            }
+        }
 
         void initialize_block_stats() {
             if (_config.collect_detailed_stats) {
@@ -1154,10 +1162,7 @@ namespace cler {
                     auto err = result.unwrap_err();
 
                     if (is_fatal(err)) {
-                        _stop_flag.store(true, std::memory_order_release);
-                        if (_on_err_terminate_cb) {
-                            _on_err_terminate_cb(_on_err_terminate_context);
-                        }
+                        terminate_on_error();
                         break;
                     }
 

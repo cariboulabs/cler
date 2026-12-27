@@ -231,7 +231,7 @@ private:
   struct alignas(details::cacheLineSize) WriterCacheLine {
     std::atomic<std::size_t> writeIndex_{0};
     std::size_t readIndexCache_{0};
-    std::size_t cumulativeWriteCount_{0};
+    std::atomic<std::size_t> cumulativeWriteCount_{0};
     std::size_t dbfLastWriteIndex_{0};
     bool dbfMirrorPending_{false};
   } writer_;
@@ -291,7 +291,7 @@ public:
     }
     write_value(writeIndex, val);
     writer_.writeIndex_.store(nextWriteIndex, std::memory_order_release);
-    ++writer_.cumulativeWriteCount_;
+    count_written(1);
   }
 
   template <typename P,
@@ -308,7 +308,7 @@ public:
     }
     write_value(writeIndex, std::forward<P>(val));
     writer_.writeIndex_.store(nextWriteIndex, std::memory_order_release);
-    ++writer_.cumulativeWriteCount_;
+    count_written(1);
   }
 
   [[nodiscard]] bool try_push(const T &val) noexcept(nothrow_v) {
@@ -324,7 +324,7 @@ public:
     }
     write_value(writeIndex, val);
     writer_.writeIndex_.store(nextWriteIndex, std::memory_order_release);
-    ++writer_.cumulativeWriteCount_;
+    count_written(1);
     return true;
   }
 
@@ -346,7 +346,7 @@ public:
     }
     write_value(writeIndex, std::forward<P>(val));
     writer_.writeIndex_.store(nextWriteIndex, std::memory_order_release);
-    ++writer_.cumulativeWriteCount_;
+    count_written(1);
     return true;
   }
 
@@ -419,7 +419,7 @@ public:
   }
 
   [[nodiscard]] std::size_t producer_thread_cumulative_write_count() const noexcept {
-    return writer_.cumulativeWriteCount_;
+    return writer_.cumulativeWriteCount_.load(std::memory_order_relaxed);
   }
 
   [[nodiscard]] std::size_t consumer_thread_cumulative_read_count() const noexcept {
@@ -462,8 +462,8 @@ public:
       std::memcpy(&buffer[0], src + firstChunk, (toWrite - firstChunk) * sizeof(T));
     }
 
-    writer_.writeIndex_.store((writeIndex + toWrite) % capacity, std::memory_order_release);
-    writer_.cumulativeWriteCount_ += toWrite;
+    writer_.writeIndex_.store(advance(writeIndex, toWrite), std::memory_order_release);
+    count_written(toWrite);
     return toWrite;
   }
 
@@ -495,7 +495,7 @@ public:
       std::memcpy(dst + firstChunk, &buffer[0], (toRead - firstChunk) * sizeof(T));
     }
 
-    const auto nextReadIndex = (readIndex + toRead) % capacity;
+    const auto nextReadIndex = advance(readIndex, toRead);
     reader_.readIndex_.store(nextReadIndex, std::memory_order_release);
     reader_.cumulativeReadCount_.store(
         reader_.cumulativeReadCount_.load(std::memory_order_relaxed) + toRead,
@@ -596,9 +596,13 @@ public:
   }
 
   void commit_read(std::size_t count) noexcept {
-    const auto capacity = base_type::capacity_;
     const auto readIndex = reader_.readIndex_.load(std::memory_order_relaxed);
-    const auto nextReadIndex = (readIndex + count) % capacity;
+    const auto nextReadIndex = advance(readIndex, count);
+    // A count taken from size() can pass the cached writer index, which would then
+    // look like a wrapped, near-full ring. Pull the cache up: empty, so it refreshes.
+    if (count > distance(readIndex, reader_.writeIndexCache_)) {
+      reader_.writeIndexCache_ = nextReadIndex;
+    }
     reader_.readIndex_.store(nextReadIndex, std::memory_order_release);
     reader_.cumulativeReadCount_.store(
         reader_.cumulativeReadCount_.load(std::memory_order_relaxed) + count,
@@ -664,9 +668,13 @@ public:
               }
           }
       }
-      const auto nextWriteIndex = (writeIndex + count) % capacity;
+      const auto nextWriteIndex = advance(writeIndex, count);
+      // Same as commit_read, for a count taken from space(): leave the cache reading full.
+      if (count >= distance(writeIndex, writer_.readIndexCache_, capacity)) {
+        writer_.readIndexCache_ = advance(nextWriteIndex, 1);
+      }
       writer_.writeIndex_.store(nextWriteIndex, std::memory_order_release);
-      writer_.cumulativeWriteCount_ += count;
+      count_written(count);
   }
 
   // The size is a lower bound: free space is computed from a cached reader index
@@ -713,6 +721,26 @@ public:
   }
 
 private:
+  // count never exceeds the capacity, so one conditional subtract replaces a
+  // division (a library call on cores without a hardware divider).
+  std::size_t advance(std::size_t index, std::size_t count) const noexcept {
+    const std::size_t next = index + count;
+    return next >= base_type::capacity_ ? next - base_type::capacity_ : next;
+  }
+
+  // Slots from one index forward to another; when_equal disambiguates empty and full.
+  std::size_t distance(std::size_t from, std::size_t to, std::size_t when_equal = 0) const noexcept {
+    if (from == to) return when_equal;
+    return to > from ? to - from : base_type::capacity_ - from + to;
+  }
+
+  // Single writer: a relaxed load and store, not an atomic read-modify-write.
+  void count_written(std::size_t count) noexcept {
+    writer_.cumulativeWriteCount_.store(
+        writer_.cumulativeWriteCount_.load(std::memory_order_relaxed) + count,
+        std::memory_order_relaxed);
+  }
+
   // Note: The padding is handled differently for heap vs stack buffers
   template <typename Index>
   T read_value(const Index &readIndex) noexcept(nothrow_v) {
