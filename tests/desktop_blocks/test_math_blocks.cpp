@@ -7,6 +7,9 @@
 #include "desktop_blocks/math/add.hpp"
 #include "desktop_blocks/math/gain.hpp" 
 #include "desktop_blocks/math/complex_demux.hpp"
+#include "desktop_blocks/math/frequency_shift.hpp"
+#include <algorithm>
+#include <random>
 
 class MathBlocksTest : public ::testing::Test {
 protected:
@@ -229,5 +232,36 @@ TEST_F(MathBlocksTest, ComplexDemuxRealImag) {
         
         EXPECT_FLOAT_EQ(actual_real, expected_real) << "Real mismatch at index " << i;
         EXPECT_FLOAT_EQ(actual_imag, expected_imag) << "Imag mismatch at index " << i;
+    }
+}
+
+// Irregular batches over many ring wraps against the ideal phase: catches phase
+// jumps at batch, wrap and resync boundaries, and long-term drift.
+TEST_F(MathBlocksTest, FrequencyShiftMatchesIdealOscillator) {
+    for (size_t buffer_size : {size_t{100}, size_t{1000}, size_t{8192}}) {
+        const double shift_hz = 312345.0, rate_hz = 2.4e6;
+        FrequencyShiftBlock block("shift", shift_hz, rate_hz, buffer_size);
+        cler::Channel<std::complex<float>> output(buffer_size);
+        std::mt19937 rng(7);
+        std::uniform_int_distribution<size_t> batch(1, buffer_size);
+
+        size_t in_index = 0, out_index = 0;
+        double worst = 0.0;
+        std::vector<std::complex<float>> scratch(8 * buffer_size);
+        while (out_index < 1'000'000) {
+            const size_t n = std::min(batch(rng), block.in.space());
+            for (size_t i = 0; i < n; ++i, ++in_index) {
+                scratch[i] = {1.0f + float(in_index % 7), float(in_index % 5) - 2.0f};
+            }
+            ASSERT_EQ(block.in.writeN(scratch.data(), n), n);
+            ASSERT_TRUE(block.procedure(&output).is_ok());
+            const size_t got = output.readN(scratch.data(), batch(rng));
+            for (size_t i = 0; i < got; ++i, ++out_index) {
+                const std::complex<double> x(1.0 + double(out_index % 7), double(out_index % 5) - 2.0);
+                const double phase = std::fmod(shift_hz / rate_hz * out_index, 1.0) * 2.0 * M_PI;
+                worst = std::max(worst, std::abs(std::complex<double>(scratch[i]) - x * std::polar(1.0, phase)));
+            }
+        }
+        EXPECT_LT(worst, 1e-3) << "buffer_size " << buffer_size;
     }
 }
